@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>オセロ AI</title>
+<style>
+* { box-sizing: border-box; }
+body {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    font-family: sans-serif;
+    background-color: #f0f0f0;
+    margin: 20px;
+}
+h1 { color: #333; font-size: clamp(1.4em, 6vw, 2em); text-align: center; }
+#status {
+    margin: 15px 0;
+    font-size: 1.1em;
+    font-weight: bold;
+    min-height: 1.5em;
+    text-align: center;
+}
+#reset {
+    padding: 10px 20px;
+    margin-top: 15px;
+    background-color: #4CAF50;
+    color: white;
+    border: none;
+    border-radius: 5px;
+    cursor: pointer;
+    font-size: 1em;
+    transition: background-color 0.3s;
+}
+#reset:hover { background-color: #45a049; }
+
+/* オセロ盤（画面の幅に合わせて縮む） */
+#board {
+    display: grid;
+    grid-template-columns: repeat(8, 1fr);
+    grid-template-rows: repeat(8, 1fr);
+    width: min(480px, 92vw);
+    aspect-ratio: 1 / 1;
+    border: 5px solid #383;
+    box-shadow: 2px 2px 10px rgba(0, 0, 0, 0.5);
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: manipulation;
+}
+.cell {
+    background-color: #008000;
+    border: 1px solid #006400;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    cursor: pointer;
+}
+.cell.valid-move:hover { background-color: #009900; }
+.cell.valid-move { box-shadow: inset 0 0 10px #FFD700; }
+.disc {
+    width: 80%;
+    height: 80%;
+    border-radius: 50%;
+    box-shadow: 0 0 5px rgba(0, 0, 0, 0.8);
+    transition: transform 0.3s ease-out;
+}
+.black { background-color: #111; }
+.white { background-color: #eee; }
+</style>
+</head>
+<body>
+<h1>オセロ AI (Alpha-Beta)</h1>
+
+<div id="board"></div>
+
+<div id="status">ゲームを初期化しています...</div>
+
+<button id="reset">ゲームをリセット</button>
+
+<script>
+// =======================================================
+// I. 定数と初期設定
+// =======================================================
+
+const EMPTY = 0;
+const BLACK = 1;
+const WHITE = 2;
+const BOARD_SIZE = 8;
+const AI_DEPTH = 5; // AIの思考深さ (深くするほど強いが重くなる)
+
+// 8方向の差分 (Dr, Dc)
+const DIRECTIONS = [
+    [-1, 0], [1, 0], [0, -1], [0, 1],
+    [-1, -1], [-1, 1], [1, -1], [1, 1]
+];
+
+// 盤面の重み表（評価関数用）
+const WEIGHTS = [
+    [100, -20, 10, 5, 5, 10, -20, 100],
+    [-20, -50, -2, -2, -2, -2, -50, -20],
+    [10, -2, 3, 1, 1, 3, -2, 10],
+    [5, -2, 1, 0, 0, 1, -2, 5],
+    [5, -2, 1, 0, 0, 1, -2, 5],
+    [10, -2, 3, 1, 1, 3, -2, 10],
+    [-20, -50, -2, -2, -2, -2, -50, -20],
+    [100, -20, 10, 5, 5, 10, -20, 100]
+];
+
+// =======================================================
+// II. Board クラスとオセロのコアロジック
+// =======================================================
+
+class Board {
+    constructor(initialCells) {
+        this.cells = initialCells || Array.from({ length: BOARD_SIZE }, () => Array(BOARD_SIZE).fill(EMPTY));
+        if (!initialCells) {
+            this.cells[3][3] = WHITE;
+            this.cells[3][4] = BLACK;
+            this.cells[4][3] = BLACK;
+            this.cells[4][4] = WHITE;
+        }
+    }
+}
+
+// (r, c) に石を置いたときに裏返る石の座標リストを返す
+Board.prototype.getFlips = function(r, c, player) {
+    if (this.cells[r][c] !== EMPTY) return [];
+    
+    const opponent = 3 - player;
+    let flips = [];
+
+    for (const [dr, dc] of DIRECTIONS) {
+        let currentFlips = [];
+        let tr = r + dr;
+        let tc = c + dc;
+
+        // 1. 相手の石が続く限り探索
+        while (tr >= 0 && tr < BOARD_SIZE && tc >= 0 && tc < BOARD_SIZE && this.cells[tr][tc] === opponent) {
+            currentFlips.push([tr, tc]);
+            tr += dr;
+            tc += dc;
+        }
+
+        // 2. 相手の石の連続の後に、自分の石があるか確認
+        if (tr >= 0 && tr < BOARD_SIZE && tc >= 0 && tc < BOARD_SIZE && this.cells[tr][tc] === player) {
+            flips = flips.concat(currentFlips);
+        }
+    }
+    return flips;
+};
+
+// 有効な手をすべてリストで返す
+Board.prototype.getValidMoves = function(player) {
+    let validMoves = [];
+    for (let r = 0; r < BOARD_SIZE; r++) {
+        for (let c = 0; c < BOARD_SIZE; c++) {
+            if (this.cells[r][c] === EMPTY) {
+                const flips = this.getFlips(r, c, player);
+                if (flips.length > 0) {
+                    validMoves.push([r, c]);
+                }
+            }
+        }
+    }
+    return validMoves;
+};
+
+// 実際に石を置いて盤面を更新した新しいBoardオブジェクトを返す
+Board.prototype.makeMove = function(r, c, player) {
+    const newCells = this.cells.map(row => [...row]); 
+    const newBoard = new Board(newCells); 
+    
+    const flips = this.getFlips(r, c, player);
+    if (flips.length === 0) {
+        return null; // 無効な手
+    }
+
+    newBoard.cells[r][c] = player;
+    for (const [fr, fc] of flips) {
+        newBoard.cells[fr][fc] = player;
+    }
+    
+    return newBoard;
+};
+
+// =======================================================
+// III. AI (Alpha-Beta Pruning)
+// =======================================================
+
+// 評価関数
+function evaluate(board, player) {
+    let score = 0;
+    const opponent = 3 - player;
+
+    for (let r = 0; r < BOARD_SIZE; r++) {
+        for (let c = 0; c < BOARD_SIZE; c++) {
+            const cell = board.cells[r][c];
+            
+            if (cell === player) {
+                score += WEIGHTS[r][c];
+            } else if (cell === opponent) {
+                score -= WEIGHTS[r][c];
+            }
+        }
+    }
+    return score;
+}
+
+// Alpha-Beta探索のコア部分 (NegaMax形式)
+function alphaBeta(board, player, depth, alpha, beta) {
+    if (depth === 0) {
+        return evaluate(board, player);
+    }
+    
+    const opponent = 3 - player;
+    const moves = board.getValidMoves(player);
+
+    if (moves.length === 0) {
+        const opponentMoves = board.getValidMoves(opponent);
+        if (opponentMoves.length === 0) {
+            // ゲーム終了判定 (終盤は石の数で評価)
+            let finalScore = 0;
+            for (let r = 0; r < BOARD_SIZE; r++) {
+                for (let c = 0; c < BOARD_SIZE; c++) {
+                    if (board.cells[r][c] === player) finalScore++;
+                    if (board.cells[r][c] === opponent) finalScore--;
+                }
+            }
+            return finalScore * 10000; 
+        }
+        // パス: 相手のターンとして再帰
+        return -alphaBeta(board, opponent, depth, -beta, -alpha); 
+    }
+
+    let value = -Infinity;
+
+    for (const [r, c] of moves) {
+        const newBoard = board.makeMove(r, c, player);
+        const evaluation = -alphaBeta(newBoard, opponent, depth - 1, -beta, -alpha);
+        
+        value = Math.max(value, evaluation);
+        alpha = Math.max(alpha, value);
+
+        if (alpha >= beta) {
+            break; // 枝刈り (Pruning)
+        }
+    }
+
+    return value;
+}
+
+// 最善手を見つけるメインAI関数
+function findBestMove(board, player, maxDepth) {
+    const moves = board.getValidMoves(player);
+    if (moves.length === 0) return null;
+
+    let bestValue = -Infinity;
+    let bestMove = moves[0];
+
+    for (const [r, c] of moves) {
+        const newBoard = board.makeMove(r, c, player);
+        const opponent = 3 - player;
+        
+        // 相手のターンから探索を開始
+        const value = -alphaBeta(newBoard, opponent, maxDepth - 1, -Infinity, Infinity);
+
+        if (value > bestValue) {
+            bestValue = value;
+            bestMove = [r, c];
+        }
+    }
+    
+    return bestMove;
+}
+
+// =======================================================
+// IV. DOM操作とゲームの進行
+// =======================================================
+
+let currentBoard;
+let currentPlayer;
+let gameActive = true;
+let isThinking = false; // AIが思考中かどうかのフラグ
+
+const statusElement = document.getElementById('status');
+const resetButton = document.getElementById('reset');
+
+// 盤面をHTML上に描画する
+Board.prototype.render = function(onClickCallback) {
+    const boardElement = document.getElementById('board');
+    boardElement.innerHTML = '';
+    const validMoves = this.getValidMoves(currentPlayer);
+    const isHumanTurn = currentPlayer === BLACK;
+
+    for (let r = 0; r < BOARD_SIZE; r++) {
+        for (let c = 0; c < BOARD_SIZE; c++) {
+            const cell = document.createElement('div');
+            cell.classList.add('cell');
+            cell.dataset.row = r;
+            cell.dataset.col = c;
+            
+            // 有効なマスに印をつけ、クリックイベントを設定
+            const isValid = validMoves.some(move => move[0] === r && move[1] === c);
+            if (isValid && isHumanTurn && !isThinking) {
+                 cell.classList.add('valid-move');
+                 cell.addEventListener('click', () => onClickCallback(r, c));
+            } else {
+                 cell.style.cursor = 'default';
+            }
+
+            // 石を描画
+            if (this.cells[r][c] !== EMPTY) {
+                const disc = document.createElement('div');
+                const colorClass = this.cells[r][c] === BLACK ? 'black' : 'white';
+                disc.classList.add('disc', colorClass);
+                cell.appendChild(disc);
+            }
+
+            boardElement.appendChild(cell);
+        }
+    }
+};
+
+// プレイヤーがマスをクリックしたときの処理 (黒番)
+function handlePlayerMove(r, c) {
+    if (!gameActive || currentPlayer !== BLACK || isThinking) return;
+
+    const newBoard = currentBoard.makeMove(r, c, currentPlayer);
+
+    if (newBoard) {
+        currentBoard = newBoard;
+        currentPlayer = 3 - currentPlayer;
+        updateGame();
+    } else {
+        // 無効な手の場合はコンソールに通知
+        console.log('無効な手です。裏返せる場所を選んでください。');
+    }
+}
+
+// ゲームの進行を制御するメイン関数
+function updateGame() {
+    if (!gameActive) return;
+
+    // 1. 盤面を描画
+    currentBoard.render(handlePlayerMove);
+
+    // 2. 有効な手をチェック
+    const moves = currentBoard.getValidMoves(currentPlayer);
+    
+    if (moves.length === 0) {
+        // パス: 相手のターンへ
+        const opponentMoves = currentBoard.getValidMoves(3 - currentPlayer);
+        
+        if (opponentMoves.length === 0) {
+            // 両者とも打つ手がない -> ゲーム終了
+            endGame();
+            return;
+        } else {
+            // パス処理
+            const playerColor = currentPlayer === BLACK ? '黒' : '白';
+            statusElement.textContent = `${playerColor}は打てる手がありません。パスします...`;
+            currentPlayer = 3 - currentPlayer;
+            
+            setTimeout(updateGame, 1000); // 1秒待って相手のターンに進む
+            return;
+        }
+    }
+    
+    // 3. ステータス表示を更新
+    const playerColor = currentPlayer === BLACK ? '黒' : '白';
+    statusElement.textContent = `${playerColor}番です。`;
+
+    // 4. AIのターン (白番)
+    if (currentPlayer === WHITE) {
+        isThinking = true; // 思考中フラグON
+        statusElement.textContent = `白（AI）が ${AI_DEPTH} 手先まで思考中です...`;
+        
+        // 思考に時間を持たせる（非同期処理）
+        setTimeout(() => {
+            // 最善手を探索
+            const bestMove = findBestMove(currentBoard, WHITE, AI_DEPTH);
+            
+            if (bestMove) {
+                const [r, c] = bestMove;
+                const newBoard = currentBoard.makeMove(r, c, WHITE);
+                
+                if (newBoard) {
+                    currentBoard = newBoard;
+                    currentPlayer = BLACK; // ターンを黒（人間）に戻す
+                }
+            } 
+            isThinking = false; // 思考中フラグOFF
+            updateGame(); // 次のターンへ
+        }, 100); // 最小限のディレイ
+    }
+}
+
+// ゲーム終了処理
+function endGame() {
+    gameActive = false;
+    let blackCount = 0;
+    let whiteCount = 0;
+    
+    for (let r = 0; r < BOARD_SIZE; r++) {
+        for (let c = 0; c < BOARD_SIZE; c++) {
+            if (currentBoard.cells[r][c] === BLACK) blackCount++;
+            if (currentBoard.cells[r][c] === WHITE) whiteCount++;
+        }
+    }
+
+    let winnerText;
+    if (blackCount > whiteCount) {
+        winnerText = '黒の勝ちです！';
+    } else if (whiteCount > blackCount) {
+        winnerText = '白の勝ちです！';
+    } else {
+        winnerText = '引き分けです。';
+    }
+    
+    statusElement.textContent = `ゲーム終了！ 黒: ${blackCount}, 白: ${whiteCount} - ${winnerText}`;
+}
+
+
+// ------------------------------------
+// イベントリスナーとゲーム開始
+// ------------------------------------
+function initializeGame() {
+    currentBoard = new Board();
+    currentPlayer = BLACK;
+    gameActive = true;
+    isThinking = false;
+    updateGame();
+}
+
+resetButton.addEventListener('click', initializeGame);
+initializeGame(); // 最初にゲームをスタート
+</script>
+</body>
+</html>
